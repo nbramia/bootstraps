@@ -534,6 +534,7 @@ ship 0 nquiet; [ -z "$(notice)" ] && ok || bad nquiet "noise after a clean run"
 # A check failure reached its caller, which is in the thread already: nothing to add.
 scenario nack; checks "$(cr test COMPLETED FAILURE)" >"$S/checks.1"; ship 10 nack; [ -z "$(notice)" ] && ok || bad nack "foreground failure shown"
 # Failed background deploy: once per owning session, the right shape per event.
+aged() { perl -e '$t = time - 1200; utime $t, $t, @ARGV' "$@"; }   # 20 minutes old
 fail_run() { # start a run in git worktree $S/wt whose background deploy fails; set id
   mkdir -p "$S/wt"; git -C "$S/wt" init -q
   echo "[$(run 2 'Deploy Prod' completed failure)]" >"$S/runs_commit.1"
@@ -553,8 +554,10 @@ OUT=$(notice prompt '{"session_id":"s2"}'); [ -z "$OUT" ] && ok || bad nfail "an
 OUT=$(notice stop "{\"session_id\":\"s2\",\"cwd\":\"$S/wtx\"}"); [ -z "$OUT" ] && ok || bad nfail "a sibling directory was shown"
 OUT=$(notice); has nfail "ship run $id"; has nfail "DEPLOY PROBLEM"; has nfail "ship --status $id"
 OUT=$(notice); [ -z "$OUT" ] && ok || bad nfail "shown twice in one session"
+# A worktree nested inside the owner's is a different worktree.
+mkdir -p "$S/wt/.claude/worktrees/x"; git -C "$S/wt/.claude/worktrees/x" init -q; OUT=$(notice prompt "$(WT s2 /.claude/worktrees/x)"); [ -z "$OUT" ] && ok || bad nfail "a nested worktree was shown"
 # A session working in the same worktree (after /clear, say) is told too.
-OUT=$(notice prompt "$(WT s2 /sub)"); has nfail "ship run $id"
+mkdir -p "$S/wt/sub"; OUT=$(notice prompt "$(WT s2 /sub)"); has nfail "ship run $id"
 OUT=$(notice agent "$(WT s3 '')"); has nfail '"additionalContext":"ship run'; printf '%s' "$OUT" | jq -e .hookSpecificOutput.additionalContext >/dev/null && ok || bad nfail "bad JSON: $OUT"
 OUT=$(notice stop "$(WT s6 '')"); has nfail '"decision":"block"'; printf '%s' "$OUT" | jq -e .reason >/dev/null && ok || bad nfail "bad stop JSON: $OUT"
 OUT=$(notice stop "$(WT s6 '')"); [ -z "$OUT" ] && ok || bad nfail "stop blocked twice"
@@ -571,11 +574,15 @@ SHIP_ORPHAN_AFTER=0 notice prompt '{"session_id":"s2"}' >/dev/null; sleep 0.3; [
 scenario norphan; fail_run; [ -z "$(notice prompt '{"session_id":"s2"}')" ] && ok || bad norphan "shown before the orphan time"
 export SHIP_ORPHAN_AFTER=0 SHIP_ORPHAN_CMD="echo >>'$S/sink'"; OUT=$(notice prompt '{"session_id":"s2"}'); [ -z "$OUT" ] && ok || bad norphan "an orphan was shown to another session"
 wait_for "$S/sink" 5; OUT=$(cat "$S/sink"); has norphan "ship run $id"; has norphan "no session that started"
-notice prompt '{"session_id":"s3"}' >/dev/null; ship-notice-orphan() { "$BIN/ship-notice" orphan </dev/null; }; ship-notice-orphan; sleep 0.3
+n=0; until [ -e "$S/state/seen/$id.sent" ] || [ "$n" -gt 50 ]; do sleep 0.1; n=$((n+1)); done; [ -e "$S/state/seen/$id.sent" ] && ok || bad norphan "a sent orphan was not noted"
+aged "$S/state/seen/$id.orphan"; notice prompt '{"session_id":"s3"}' >/dev/null; ship-notice-orphan() { "$BIN/ship-notice" orphan </dev/null; }; ship-notice-orphan; sleep 0.3
 [ "$(grep -c "ship run $id" "$S/sink")" = 1 ] && ok || bad norphan "sent to the sink more than once"
 # A failing sink hands the orphan to the next session of any kind.
 scenario nsinkfail; fail_run; export SHIP_ORPHAN_AFTER=0 SHIP_ORPHAN_CMD=false; OUT=$(notice prompt '{"session_id":"s2"}'); [ -z "$OUT" ] && ok || bad nsinkfail "shown while the sink ran"
 wait_for "$S/state/seen/$id.nosink" 5 && ok || bad nsinkfail "a failed sink was not noted"; OUT=$(notice prompt '{"session_id":"s3"}'); has nsinkfail "ship run $id"
+# A claim whose hook died before the sink answered is claimed again after ten minutes.
+scenario nstale; fail_run; mkdir -p "$S/state/seen/$id.orphan"; export SHIP_ORPHAN_AFTER=0 SHIP_ORPHAN_CMD="echo >>'$S/sink'"; notice prompt '{"session_id":"s2"}' >/dev/null; sleep 0.3; [ ! -e "$S/sink" ] && ok || bad nstale "a fresh claim was ignored"
+aged "$S/state/seen/$id.orphan"; notice prompt '{"session_id":"s2"}' >/dev/null; wait_for "$S/sink" 5 && ok || bad nstale "a stale claim was never retried"
 # With no sink, an orphan goes to the next session of any kind, once.
 scenario npublic; fail_run; export SHIP_ORPHAN_AFTER=0; OUT=$(notice prompt '{"session_id":"s2"}'); has npublic "ship run $id"
 OUT=$(notice prompt '{"session_id":"s3"}'); [ -z "$OUT" ] && ok || bad npublic "an orphan went to a second session"
