@@ -4,6 +4,9 @@
 #   deploy=none             repo has no deploy to watch
 #   advisory=Name A|Name B  checks whose red does not stop the run; shown in the RESULT
 #                           line. A required check stays required.
+# * orphan=<command>        where ship-notice sends a failed run no owning session saw in
+#                           time; the message is its last argument
 example-org/web-app deploy=Deploy Production|Deploy Staging
 example-org/internal-library deploy=none
 example-org/data-pipeline advisory=Nightly Benchmarks|Coverage Report
+* orphan=python3 "$HOME/bin/notify"

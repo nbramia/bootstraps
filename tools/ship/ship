@@ -41,7 +41,8 @@ ship does not wait for a running deploy, so a repo needs workflow concurrency to
 Config: ~/Code/Sync/bin/ship.conf, lines of "owner/repo deploy=Name A|Name B" or
 "owner/repo deploy=none", naming the deploys to watch in place of automatic discovery,
 and "owner/repo advisory=Name A|Name B": checks whose red does not stop the run. It shows
-in the RESULT line. A required check cannot be advisory.
+in the RESULT line. A required check cannot be advisory. "* orphan=<command>" is where
+ship-notice sends a failed run that no session that owns it was told about.
 Env (seconds): SHIP_POLL=15 SHIP_CHECK_TIMEOUT=3600 SHIP_DEPLOY_START_TIMEOUT=300
   SHIP_DEPLOY_TIMEOUT=3600 SHIP_MISSING_GRACE=300 SHIP_CHECK_GRACE=20
   SHIP_MERGE_CONFIRM_TIMEOUT=120 SHIP_BLOCKED_SETTLE=30 SHIP_DEPLOY_PROBE=30
@@ -203,13 +204,20 @@ finish() { # code message
   log "$line"
   if [ -n "$RUN_ARG" ]; then
     rec deploy "$1 $line"
-    case "$1" in "$EX_OK"|"$EX_NOT_WATCHED") rm -f "$ACTIVE/$RUN_ID" ;; esac
+    case "$1" in "$EX_OK"|"$EX_NOT_WATCHED") rm -f "$ACTIVE/$RUN_ID" ;; *) orphan_backstop ;; esac
   else
     rec result "$1 $line"
     # A merge request with no confirmed answer stays flagged, as does a running watch.
     if [ "$WATCHING" = 0 ] && { [ "$MERGE_ATTEMPTED" = 0 ] || [ -n "$MERGE_SHA" ]; }; then rm -f "$ACTIVE/$RUN_ID"; fi
   fi
   exit "$1"
+}
+# If no session that owns this run is shown its failure in time, ship-notice hands it to the
+# orphan sink. This wakes it then, in case no Claude session runs a hook on this machine.
+orphan_backstop() {
+  local n=${0%/*}/ship-notice
+  [ -x "$n" ] || return 0
+  ( sleep "${SHIP_ORPHAN_AFTER:-1800}"; exec "$n" orphan ) </dev/null >/dev/null 2>&1 3>&- &
 }
 on_signal() {
   [ "$FINAL_DONE" = 0 ] || return 0
@@ -1061,7 +1069,14 @@ if [ -z "$REPO" ]; then
 fi
 [[ "$REPO" =~ ^[^/[:space:]]+/[^/[:space:]]+$ ]] || finish "$EX_USAGE" "bad repo: $REPO"
 OWNER=${REPO%%/*}; NAME=${REPO#*/}
-[ -n "$RUN_ARG" ] || rec repo "$REPO"
+if [ -z "$RUN_ARG" ]; then
+  rec repo "$REPO"
+  # Whose run this is: the Claude session that ran ship, and the git worktree it ran in.
+  # ship-notice tells only them about it.
+  OWNER_DIR=$(git rev-parse --show-toplevel 2>/dev/null </dev/null) || OWNER_DIR=""
+  [ "$OWNER_DIR" != "$HOME" ] || OWNER_DIR=""
+  rec owner "${CLAUDE_CODE_SESSION_ID:--} $OWNER_DIR"
+fi
 
 if [ -n "$WATCH_SHA" ]; then
   MW=commit
