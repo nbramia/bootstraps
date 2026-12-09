@@ -1,27 +1,41 @@
 #!/bin/bash
-# Claude Code hook: tell a session about a failed deploy or a dead ship run. Silent and
-# fast when there is none. Arg: session, prompt, agent (PostToolUse on Agent) or stop.
-# Each run is shown once per session and stays flagged until `ship --status <id>`.
+# Claude Code hook: tell a session about a failed deploy or a dead ship run that it started.
+# Silent and fast when there is none. Arg: session, prompt, agent (PostToolUse on Agent),
+# stop, or orphan (no session: only hand unseen runs to the orphan sink).
+# A run belongs to the Claude session that ran ship, and to any session working in the same
+# git worktree. Each run is shown once per such session and stays flagged until
+# `ship --status <id>`. A run no owner has been shown within SHIP_ORPHAN_AFTER seconds
+# (1800) goes to the orphan sink once: the `* orphan=<command>` line in ship.conf, run with
+# the message as its last argument. With no sink, or when it fails, the next session of
+# any kind is shown it.
 trap 'exit 0' ERR
 exec 2>/dev/null
 ROOT=${SHIP_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ship}
 set -- "${1:-session}" "$ROOT"/active/*
 [ -e "$2" ] || exit 0
-# Unattended jobs must not get noisy. Their runs stay flagged for the next person.
-case "${CLAUDE_CODE_ENTRYPOINT:-}" in sdk-*) [ -n "${SHIP_NOTICE_FORCE:-}" ] || exit 0 ;; esac
 event=$1; shift
-input=$(cat)
+input=""; [ "$event" = orphan ] || input=$(cat)
 # Inside a subagent, even for its own Agent call: being shown there would use up the
 # once-per-session notice, and the main thread would never see it.
 case "$input" in *'"agent_id"'*) exit 0 ;; esac
 case "$input" in *'"stop_hook_active":true'*|*'"stop_hook_active": true'*) exit 0 ;; esac
-session=$(printf '%s' "$input" | sed -n 's/.*"session_id":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+field() { printf '%s' "$input" | sed -n "s/.*\"$1\":[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n 1; }
+session=$(field session_id) cwd=$(field cwd)
+# Unattended jobs hear only about their own runs, never about other work.
+sdk=0; case "${CLAUDE_CODE_ENTRYPOINT:-}" in sdk-*) [ -n "${SHIP_NOTICE_FORCE:-}" ] || sdk=1 ;; esac
+after=${SHIP_ORPHAN_AFTER:-1800}
+conf=${SHIP_CONF:-$HOME/Code/Sync/bin/ship.conf}
+sink=${SHIP_ORPHAN_CMD-$( [ -f "$conf" ] && sed -n 's/^\*[[:space:]][[:space:]]*orphan=//p' "$conf" | tail -n 1)}
 seen=$ROOT/seen; mkdir -p "$seen"
-msg=""
+now=$(date +%s) msg="" orphans="" orphan_ids="" top=""
 last() { sed -n "s/^[0-9]* $2 //p" "$1" | tail -n 1; }
 for a in "$@"; do
   id=${a##*/}; f=$ROOT/runs/$id
   if [ ! -f "$f" ] || [ -n "$(find "$a" -mtime +7)" ]; then rm -f "$a"; continue; fi
+  o=$(last "$f" owner)
+  # A run recorded with no owner line predates ownership and is never announced.
+  [ -n "$o" ] || continue
+  osess=${o%% *} odir=${o#* }; [ "$odir" != "$o" ] || odir=""
   what="" d=$(last "$f" deploy) r=$(last "$f" result) p=$(last "$f" proc)
   if [ -n "$d" ]; then
     what="DEPLOY PROBLEM: ${d#* }"
@@ -34,13 +48,45 @@ for a in "$@"; do
   else
     what="DIED at stage $(last "$f" stage), PR #$(last "$f" pr) in $(last "$f" repo). It may have merged."
   fi
-  key=$seen/$id.${session:-none}
+  line="ship run $id: $(printf '%s' "$what" | cut -c1-260) Check it: ship --status $id"
+  mine=0
+  if [ -n "$session" ] && [ "$session" = "$osess" ]; then mine=1
+  elif [ "$sdk" = 0 ] && [ -n "$odir" ] && [ -n "$cwd" ]; then
+    # The same worktree, not one nested inside it, such as .claude/worktrees/<name>.
+    case "$cwd/" in "$odir"/*)
+      [ -n "$top" ] || top=$(git -C "$cwd" rev-parse --show-toplevel </dev/null) || top=-
+      [ "$top" != "$odir" ] || mine=1 ;;
+    esac
+  fi
+  # The newest line of the record is when it last changed: the failure, or the last sign of life.
+  age=$(( now - $(tail -n 1 "$f" | cut -d' ' -f1) ))
+  if [ "$mine" = 0 ] && [ ! -e "$seen/$id.delivered" ] && [ "$age" -ge "$after" ]; then
+    if [ -n "$sink" ] && [ ! -e "$seen/$id.nosink" ]; then
+      [ ! -e "$seen/$id.sent" ] || continue
+      # A claim with no answer after ten minutes died with its hook: claim it again.
+      [ -z "$(find "$seen/$id.orphan" -prune -mmin +10)" ] || rmdir "$seen/$id.orphan"
+      if mkdir "$seen/$id.orphan"; then orphans="$orphans$line
+"; orphan_ids="$orphan_ids $id"; fi
+      continue
+    fi
+    [ "$sdk" = 1 ] || mine=1
+  fi
+  [ "$mine" = 1 ] && [ "$event" != orphan ] && [ -n "$session" ] || continue
+  key=$seen/$id.$session
   [ ! -f "$key" ] || continue
-  : >"$key"
-  msg="${msg}ship run $id: $(printf '%s' "$what" | cut -c1-260) Check it: ship --status $id
+  : >"$key"; : >"$seen/$id.delivered"
+  msg="$msg$line
 "
 done
-find "$seen" -type f -mtime +8 -delete
+find "$seen" -mindepth 1 -mtime +8 -exec rm -rf {} + 2>/dev/null
+if [ -n "$orphans" ]; then
+  text="ship on $(hostname -s 2>/dev/null || hostname): no session that started these runs has seen them.
+$orphans"
+  # When the sink fails, the next session of any kind is told instead.
+  ( if sh -c "$sink"' "$@"' ship-orphan "$text" </dev/null >/dev/null 2>&1; then f=sent; else f=nosink; fi
+    for i in $orphan_ids; do : >"$seen/$i.$f"; done ) </dev/null >/dev/null 2>&1 &
+  [ "$event" != orphan ] || wait
+fi
 [ -n "$msg" ] || exit 0
 esc=$(printf '%s' "$msg" | sed 's/\\/\\\\/g; s/"/\\"/g' | awk '{ printf "%s\\n", $0 }' | tr -d '\000-\011\013-\037')
 case "$event" in

@@ -31,6 +31,8 @@ scenario() {
   export SHIP_CHECK_GRACE=0 SHIP_BLOCKED_SETTLE=0 SHIP_MISSING_GRACE=0 SHIP_DEPLOY_START_TIMEOUT=0 SHIP_MERGE_CONFIRM_TIMEOUT=0
   # Short ceilings, so a bug shows as a wrong exit code and never as a hung suite.
   export SHIP_STATE_DIR=$S/state
+  # Runs belong to session s1 unless a test says otherwise, and never reach a real sink.
+  export CLAUDE_CODE_SESSION_ID=s1 SHIP_ORPHAN_AFTER=3600; unset SHIP_ORPHAN_CMD
   echo '[]' >"$S/runs_wf.json"
   : >"$S/ship.conf"
   export SHIP_DEPLOY_PROBE=0
@@ -531,24 +533,65 @@ scenario nquiet; [ -z "$(notice)" ] && ok || bad nquiet "noise with no runs"
 ship 0 nquiet; [ -z "$(notice)" ] && ok || bad nquiet "noise after a clean run"
 # A check failure reached its caller, which is in the thread already: nothing to add.
 scenario nack; checks "$(cr test COMPLETED FAILURE)" >"$S/checks.1"; ship 10 nack; [ -z "$(notice)" ] && ok || bad nack "foreground failure shown"
-# Failed background deploy: once per session, the right shape per event, silent for unattended.
-scenario nfail; echo "[$(run 2 'Deploy Prod' completed failure)]" >"$S/runs_commit.1"; OUT=$("$BASH" "$BIN/ship" 7 --repo o/r 2>&1); id=$(run_of); n=0; until grep -q '^[0-9]* deploy ' "$S/state/runs/$id" || [ "$n" -gt 100 ]; do sleep 0.1; n=$((n+1)); done
-OUT=$(ENTRY=sdk-cli notice); [ -z "$OUT" ] && ok || bad nfail "unattended job got noise"
+# Failed background deploy: once per owning session, the right shape per event.
+aged() { perl -e '$t = time - 1200; utime $t, $t, @ARGV' "$@"; }   # 20 minutes old
+fail_run() { # start a run in git worktree $S/wt whose background deploy fails; set id
+  mkdir -p "$S/wt"; git -C "$S/wt" init -q
+  echo "[$(run 2 'Deploy Prod' completed failure)]" >"$S/runs_commit.1"
+  OUT=$(cd "$S/wt" && "$BASH" "$BIN/ship" 7 --repo o/r 2>&1); id=$(run_of)
+  local n=0; until grep -q '^[0-9]* deploy ' "$S/state/runs/$id" || [ "$n" -gt 100 ]; do sleep 0.1; n=$((n+1)); done
+}
+WT() { printf '{"session_id":"%s","cwd":"%s"}' "$1" "$S/wt$2"; }
+scenario nfail; fail_run
+grep -q "^[0-9]* owner s1 $S/wt\$" "$S/state/runs/$id" && ok || bad nfail "owner not recorded: $(grep owner "$S/state/runs/$id")"
+OUT=$(ENTRY=sdk-cli notice session "$(WT s9 '')"); [ -z "$OUT" ] && ok || bad nfail "unattended job got another session's run"
 OUT=$(notice session '{"session_id":"s9","agent_id":"a1"}'); [ -z "$OUT" ] && ok || bad nfail "subagent got noise"
 # A nested subagent's own Agent call must not use up the main thread's notice.
 OUT=$(notice agent '{"session_id":"s1","agent_id":"a1"}'); [ -z "$OUT" ] && ok || bad nfail "nested Agent call was shown"
 OUT=$(notice agent '{"session_id": "s1", "agent_id": "a1"}'); [ -z "$OUT" ] && ok || bad nfail "nested Agent call, spaced JSON"
+# Other sessions on the machine, in other directories, hear nothing.
+OUT=$(notice prompt '{"session_id":"s2"}'); [ -z "$OUT" ] && ok || bad nfail "another session was shown"
+OUT=$(notice stop "{\"session_id\":\"s2\",\"cwd\":\"$S/wtx\"}"); [ -z "$OUT" ] && ok || bad nfail "a sibling directory was shown"
 OUT=$(notice); has nfail "ship run $id"; has nfail "DEPLOY PROBLEM"; has nfail "ship --status $id"
 OUT=$(notice); [ -z "$OUT" ] && ok || bad nfail "shown twice in one session"
-OUT=$(notice prompt '{"session_id":"s2"}'); has nfail "ship run $id"
-OUT=$(notice agent '{"session_id":"s3"}'); has nfail '"additionalContext":"ship run'; printf '%s' "$OUT" | jq -e .hookSpecificOutput.additionalContext >/dev/null && ok || bad nfail "bad JSON: $OUT"
-OUT=$(notice stop '{"session_id":"s6"}'); has nfail '"decision":"block"'; printf '%s' "$OUT" | jq -e .reason >/dev/null && ok || bad nfail "bad stop JSON: $OUT"
-OUT=$(notice stop '{"session_id":"s6"}'); [ -z "$OUT" ] && ok || bad nfail "stop blocked twice"
-OUT=$(notice stop '{"session_id":"s7","stop_hook_active":true}'); [ -z "$OUT" ] && ok || bad nfail "stop ignored stop_hook_active"
-status "$id"; OUT=$(notice prompt '{"session_id":"s4"}'); [ -z "$OUT" ] && ok || bad nfail "still shown after --status"
+# A worktree nested inside the owner's is a different worktree.
+mkdir -p "$S/wt/.claude/worktrees/x"; git -C "$S/wt/.claude/worktrees/x" init -q; OUT=$(notice prompt "$(WT s2 /.claude/worktrees/x)"); [ -z "$OUT" ] && ok || bad nfail "a nested worktree was shown"
+# A session working in the same worktree (after /clear, say) is told too.
+mkdir -p "$S/wt/sub"; OUT=$(notice prompt "$(WT s2 /sub)"); has nfail "ship run $id"
+OUT=$(notice agent "$(WT s3 '')"); has nfail '"additionalContext":"ship run'; printf '%s' "$OUT" | jq -e .hookSpecificOutput.additionalContext >/dev/null && ok || bad nfail "bad JSON: $OUT"
+OUT=$(notice stop "$(WT s6 '')"); has nfail '"decision":"block"'; printf '%s' "$OUT" | jq -e .reason >/dev/null && ok || bad nfail "bad stop JSON: $OUT"
+OUT=$(notice stop "$(WT s6 '')"); [ -z "$OUT" ] && ok || bad nfail "stop blocked twice"
+OUT=$(notice stop '{"session_id":"s1","stop_hook_active":true}'); [ -z "$OUT" ] && ok || bad nfail "stop ignored stop_hook_active"
+status "$id"; OUT=$(notice prompt "$(WT s4 '')"); [ -z "$OUT" ] && ok || bad nfail "still shown after --status"
+# An unattended job hears about its own run.
+scenario nsdk; fail_run; OUT=$(ENTRY=sdk-cli notice); has nsdk "ship run $id"
+# A run with no owner line predates ownership and is never announced.
+scenario nlegacy; fail_run; sed -i.bak '/^[0-9]* owner /d' "$S/state/runs/$id"; OUT=$(notice); [ -z "$OUT" ] && ok || bad nlegacy "ownerless run shown"
+# Seen by its owner in time: never an orphan.
+scenario nown; fail_run; export SHIP_ORPHAN_CMD="echo >>'$S/sink'"; OUT=$(notice); has nown "ship run $id"
+SHIP_ORPHAN_AFTER=0 notice prompt '{"session_id":"s2"}' >/dev/null; sleep 0.3; [ ! -e "$S/sink" ] && ok || bad nown "a delivered run went to the sink"
+# Unseen past SHIP_ORPHAN_AFTER: to the sink once, and to no other session.
+scenario norphan; fail_run; [ -z "$(notice prompt '{"session_id":"s2"}')" ] && ok || bad norphan "shown before the orphan time"
+export SHIP_ORPHAN_AFTER=0 SHIP_ORPHAN_CMD="echo >>'$S/sink'"; OUT=$(notice prompt '{"session_id":"s2"}'); [ -z "$OUT" ] && ok || bad norphan "an orphan was shown to another session"
+wait_for "$S/sink" 5; OUT=$(cat "$S/sink"); has norphan "ship run $id"; has norphan "no session that started"
+n=0; until [ -e "$S/state/seen/$id.sent" ] || [ "$n" -gt 50 ]; do sleep 0.1; n=$((n+1)); done; [ -e "$S/state/seen/$id.sent" ] && ok || bad norphan "a sent orphan was not noted"
+aged "$S/state/seen/$id.orphan"; notice prompt '{"session_id":"s3"}' >/dev/null; ship-notice-orphan() { "$BIN/ship-notice" orphan </dev/null; }; ship-notice-orphan; sleep 0.3
+[ "$(grep -c "ship run $id" "$S/sink")" = 1 ] && ok || bad norphan "sent to the sink more than once"
+# A failing sink hands the orphan to the next session of any kind.
+scenario nsinkfail; fail_run; export SHIP_ORPHAN_AFTER=0 SHIP_ORPHAN_CMD=false; OUT=$(notice prompt '{"session_id":"s2"}'); [ -z "$OUT" ] && ok || bad nsinkfail "shown while the sink ran"
+wait_for "$S/state/seen/$id.nosink" 5 && ok || bad nsinkfail "a failed sink was not noted"; OUT=$(notice prompt '{"session_id":"s3"}'); has nsinkfail "ship run $id"
+# A claim whose hook died before the sink answered is claimed again after ten minutes.
+scenario nstale; fail_run; mkdir -p "$S/state/seen/$id.orphan"; export SHIP_ORPHAN_AFTER=0 SHIP_ORPHAN_CMD="echo >>'$S/sink'"; notice prompt '{"session_id":"s2"}' >/dev/null; sleep 0.3; [ ! -e "$S/sink" ] && ok || bad nstale "a fresh claim was ignored"
+aged "$S/state/seen/$id.orphan"; notice prompt '{"session_id":"s2"}' >/dev/null; wait_for "$S/sink" 5 && ok || bad nstale "a stale claim was never retried"
+# With no sink, an orphan goes to the next session of any kind, once.
+scenario npublic; fail_run; export SHIP_ORPHAN_AFTER=0; OUT=$(notice prompt '{"session_id":"s2"}'); has npublic "ship run $id"
+OUT=$(notice prompt '{"session_id":"s3"}'); [ -z "$OUT" ] && ok || bad npublic "an orphan went to a second session"
+# The deploy watch wakes the sink itself when no session runs a hook.
+scenario nbackstop; export SHIP_ORPHAN_AFTER=1 SHIP_ORPHAN_CMD="echo >>'$S/sink'"; fail_run; wait_for "$S/sink" 10 && ok || bad nbackstop "the watch never woke the sink"
+OUT=$(cat "$S/sink" 2>/dev/null); has nbackstop "ship run $id"
 # A run dead right after the merge call, and a dead watch.
 scenario ndead; arm after-merge-call; start_bg --no-deploy-watch; wait_for "$S/hook/after-merge-call.reached" 10; kill -CONT "$P"; kill -9 "$P"; wait "$P" 2>/dev/null; unset SHIP_TEST_HOOK; OUT=$(notice); has ndead "DIED at stage merging"
-scenario ndeadw; echo "[$(run 2 'Deploy Prod' in_progress '')]" >"$S/runs_commit.1"; OUT=$("$BASH" "$BIN/ship" 7 --repo o/r 2>&1); [ -z "$(notice)" ] && ok || bad ndeadw "noise while the watch runs"; id=$(run_of); kill -9 "$(sed -n 's/^[0-9]* proc //p' "$S/state/runs/$id" | tail -1 | cut -d' ' -f1)"; sleep 0.2; OUT=$(notice session '{"session_id":"s5"}'); has ndeadw "DEPLOY WATCH DIED"
+scenario ndeadw; echo "[$(run 2 'Deploy Prod' in_progress '')]" >"$S/runs_commit.1"; OUT=$("$BASH" "$BIN/ship" 7 --repo o/r 2>&1); [ -z "$(notice)" ] && ok || bad ndeadw "noise while the watch runs"; id=$(run_of); kill -9 "$(sed -n 's/^[0-9]* proc //p' "$S/state/runs/$id" | tail -1 | cut -d' ' -f1)"; sleep 0.2; OUT=$(notice session '{"session_id":"s1"}'); has ndeadw "DEPLOY WATCH DIED"
 # A run that died while waiting did nothing, so it is not news.
 scenario nwait; arm stage-waiting; start_bg; wait_for "$S/hook/stage-waiting.reached" 10; kill -CONT "$P"; kill -9 "$P"; wait "$P" 2>/dev/null; unset SHIP_TEST_HOOK; [ -z "$(notice)" ] && ok || bad nwait "a died-while-waiting run was shown"
 # Idle means no work: it must return without waiting on stdin, even if stdin never closes.
